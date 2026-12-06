@@ -105,6 +105,10 @@ export class HostLobby {
             created.pc.close();
             break;
           }
+          if (!answerText) {
+            created.pc.close();
+            break;
+          }
           // Remove this handoff before accepting the peer so later guests
           // cannot accidentally answer a stale offer.
           relayDelete(`answer-${code}`);
