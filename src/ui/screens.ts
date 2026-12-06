@@ -255,6 +255,11 @@ export class App {
 
     const renderRoster = (players: PlayerInfo[]) => {
       rosterEl.replaceChildren(...players.map((p) => rosterItem(p, p.id === localInfo.id ? " (you, host)" : "")));
+      if (this.race && this.activeHostLobby === hostLobby) {
+        for (const player of players) {
+          if (player.id !== localInfo.id) this.race.addRemote(player);
+        }
+      }
     };
     renderRoster(hostLobby.players);
     hostLobby.onRosterChange(renderRoster);
@@ -265,7 +270,11 @@ export class App {
       addPlayerBtn.disabled = true;
       inviteBox.replaceChildren();
 
-      const invite = hostLobby.createInvite();
+      const invite = hostLobby.createInvite({
+        onGuestConnected: (player, total) => {
+          statusEl.textContent = `${player.name} connected. ${total} player${total === 1 ? "" : "s"} joined; others can use the same code.`;
+        },
+      });
       const qrCanvas = h("canvas");
       const cancelBtn = button("Cancel", "btn btn-ghost", () => {
         invite.cancel();
@@ -274,17 +283,17 @@ export class App {
         statusEl.textContent = "";
       });
       inviteBox.append(
-        h("p", "hint", "Give your friend this code, or let them scan the QR:"),
+        h("p", "hint", "Share this code or QR with everyone joining. Keep this invite open until all players are connected:"),
         h("div", "room-code", invite.code),
         qrCanvas,
         cancelBtn,
       );
       renderQR(qrCanvas, codeToQrPayload(invite.code)).catch(() => {});
-      statusEl.textContent = `Waiting for a friend to enter ${invite.code}…`;
+      statusEl.textContent = `Waiting for players to enter ${invite.code}…`;
 
       invite.waitForGuest
-        .then(() => {
-          statusEl.textContent = "Player connected! Add another, or start the race.";
+        .then((players) => {
+          statusEl.textContent = `${players.length} player${players.length === 1 ? "" : "s"} connected. Start the race when ready.`;
           inviteBox.replaceChildren();
           addPlayerBtn.disabled = false;
         })
@@ -715,10 +724,9 @@ export class App {
     lapEl.textContent = `Lap ${Math.min(race.localCar.lap + 1, LAPS_TO_WIN)} / ${LAPS_TO_WIN}`;
     timerEl.textContent = formatTime(race.localCar.raceTimeMs);
 
-    // Divisor tuned so the car's absolute max speed (boosted) displays as
-    // exactly 100 km/h — the physics max is 460 * 1.55 boost = 713.
-    const speed = Math.round(Math.abs(race.localCar.speed) / 7.13);
-    const top = Math.round(race.localCar.topSpeed / 7.13);
+    // 10 world units per km/h: normal max is 46 km/h and boost raises it.
+    const speed = Math.round(Math.abs(race.localCar.speed) / 10);
+    const top = Math.round(race.localCar.topSpeed / 10);
     speedEl.textContent = `${speed} km/h  ·  top ${top}`;
 
     standingsEl.replaceChildren(
