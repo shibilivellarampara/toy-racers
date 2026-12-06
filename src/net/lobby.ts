@@ -26,13 +26,17 @@ function decodePayload(raw: string): QRPayload {
 
 type Listener<T> = (arg: T) => void;
 
-const POLL_INTERVAL_MS = 1500;
+const POLL_INTERVAL_MS = 250;
 const WAIT_TIMEOUT_MS = 5 * 60 * 1000;
 
 export interface PendingInvite {
   code: string;
-  waitForGuest: Promise<PlayerInfo>;
+  waitForGuest: Promise<PlayerInfo[]>;
   cancel: () => void;
+}
+
+export interface InviteProgress {
+  onGuestConnected?: (player: PlayerInfo, total: number) => void;
 }
 
 /** Runs on the device that starts the race; relays state between all guests. */
@@ -59,31 +63,69 @@ export class HostLobby {
 
   /**
    * Generates a fresh invite (a short room code, backed by a relay so the
-   * QR only needs to encode the code itself) and waits for a guest to
-   * connect. Resolves once that guest's data channel is open and roster'd.
+   * QR only needs to encode the code itself) and keeps accepting guests
+   * under the same code until the host cancels the invite.
    */
-  createInvite(): PendingInvite {
-    const code = randomRoomCode();
+  createInvite(progress: InviteProgress = {}): PendingInvite {
+    // Do not reuse the same short code while this page is open. Reusing a
+    // relay key can let a late answer from a previous invite join the next
+    // peer connection, or make two simultaneous hosts collide.
+    let code = randomRoomCode();
+    while (activeRoomCodes.has(code)) code = randomRoomCode();
+    activeRoomCodes.add(code);
     let cancelled = false;
+    let cleanedUp = false;
+    const cleanup = () => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      activeRoomCodes.delete(code);
+      relayDelete(`offer-${code}`);
+      relayDelete(`answer-${code}`);
+    };
 
+    const connectedPlayers: PlayerInfo[] = [];
     const waitForGuest = (async () => {
-      const { pc, control, state, offer } = await createHostOffer();
-      await relayPut(`offer-${code}`, encodePayload({ k: "offer", sdp: offer }));
+      try {
+        const deadline = Date.now() + WAIT_TIMEOUT_MS;
+        while (!cancelled) {
+          if (Date.now() > deadline) throw new Error("No one joined in time. Try generating a new code.");
+          // Create a separate peer connection for each player, while keeping
+          // the same human-facing room code. The relay is single-slot, so
+          // only one answer may be in flight at a time.
+          const created = await createHostOffer();
+          await relayPut(`offer-${code}`, encodePayload({ k: "offer", sdp: created.offer }));
 
-      const deadline = Date.now() + WAIT_TIMEOUT_MS;
-      while (!cancelled) {
-        if (Date.now() > deadline) throw new Error("No one joined in time. Try generating a new code.");
-        await sleep(POLL_INTERVAL_MS);
-        if (cancelled) break;
-        const answerText = await relayGet(`answer-${code}`);
-        if (answerText) {
-          relayDelete(`offer-${code}`);
+          let answerText: string | null = null;
+          while (!cancelled && !answerText) {
+            if (Date.now() > deadline) throw new Error("No one joined in time. Try generating a new code.");
+            answerText = await relayGet(`answer-${code}`);
+            if (!answerText) await sleep(POLL_INTERVAL_MS);
+          }
+          if (cancelled) {
+            created.pc.close();
+            break;
+          }
+          // Remove this handoff before accepting the peer so later guests
+          // cannot accidentally answer a stale offer.
           relayDelete(`answer-${code}`);
-          return this.acceptAnswer(pc, control, state, answerText);
+          relayDelete(`offer-${code}`);
+          let player: PlayerInfo;
+          try {
+            player = await this.acceptAnswer(created.pc, created.control, created.state, answerText, deadline);
+          } catch (err) {
+            created.pc.close();
+            if (Date.now() >= deadline) throw err;
+            continue;
+          }
+          connectedPlayers.push(player);
+          progress.onGuestConnected?.(player, connectedPlayers.length);
         }
+        return connectedPlayers;
+      } catch (err) {
+        throw err;
+      } finally {
+        cleanup();
       }
-      pc.close();
-      throw new Error("Cancelled");
     })();
 
     return {
@@ -91,6 +133,7 @@ export class HostLobby {
       waitForGuest,
       cancel: () => {
         cancelled = true;
+        cleanup();
       },
     };
   }
@@ -100,15 +143,23 @@ export class HostLobby {
     control: RTCDataChannel,
     state: RTCDataChannel,
     answerPayload: string,
+    deadline: number,
   ): Promise<PlayerInfo> {
     const parsed = decodePayload(answerPayload);
     if (parsed.k !== "answer") throw new Error("That code is an invite, not an answer.");
     const link = await completeHostConnection(pc, control, state, parsed.sdp);
 
     let resolvedId = randomPlayerId();
-    return new Promise<PlayerInfo>((resolve) => {
+    return new Promise<PlayerInfo>((resolve, reject) => {
+      let welcomed = false;
+      const connectionTimeout = setTimeout(() => {
+        link.close();
+        if (!welcomed) reject(new Error("Player connection timed out. The invite is still available."));
+      }, Math.max(0, deadline - Date.now()));
       link.onMessage((msg) => {
         if (msg.type === "hello") {
+          if (welcomed) return;
+          welcomed = true;
           const slot = this.nextSlot++;
           const color = this.assignColor(msg.player.color);
           const info: PlayerInfo = {
@@ -123,13 +174,22 @@ export class HostLobby {
             (a, b) => a.slot - b.slot,
           );
           this.broadcastRoster();
+          clearTimeout(connectionTimeout);
           resolve(info);
         } else {
+          if (!welcomed) return;
           this.messageListeners.forEach((fn) => fn({ msg, fromId: resolvedId }));
           this.relay(msg, resolvedId);
         }
       });
-      link.onClose(() => this.removePlayer(resolvedId));
+      link.onClose(() => {
+        clearTimeout(connectionTimeout);
+        if (!welcomed) {
+          reject(new Error("Player connection closed before joining. The invite is still available."));
+          return;
+        }
+        this.removePlayer(resolvedId);
+      });
     });
   }
 
@@ -172,6 +232,8 @@ export class HostLobby {
     this.links.clear();
   }
 }
+
+const activeRoomCodes = new Set<string>();
 
 /** Runs on a friend's device joining someone else's race. */
 export class GuestLobby {

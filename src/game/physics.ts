@@ -15,9 +15,10 @@ export interface CarTuning {
 }
 
 export const DEFAULT_TUNING: CarTuning = {
+  // 460 world units maps to 46 km/h on the HUD (10 units per km/h).
   maxSpeed: 460,
   maxReverseSpeed: -180,
-  acceleration: 280,
+  acceleration: 700,
   brakeDeceleration: 480,
   drag: 1.4,
   turnRate: 3.1,
@@ -27,7 +28,7 @@ export const DEFAULT_TUNING: CarTuning = {
 
 export const BOOST_DURATION = 2.5; // seconds
 export const BOOST_COOLDOWN = 4; // seconds before a pad can retrigger on the same car
-const BOOST_SPEED_MULT = 1.55;
+const BOOST_SPEED_MULT = 1.65;
 const BOOST_ACCEL_MULT = 1.8;
 const POTHOLE_SPEED_LOSS = 0.5; // fraction of speed shed on impact
 export const POTHOLE_COOLDOWN = 1.2; // seconds before the same pothole can retrigger
